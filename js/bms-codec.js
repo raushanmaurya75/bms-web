@@ -144,6 +144,86 @@ export function createDefaultSettings() {
   };
 }
 
+// Hard limits used to reject a settings write before anything reaches the BMS.
+export const SETTINGS_LIMITS = {
+  cellOvpMv: { min: 3000, max: 4300, label: 'Max Cell' },
+  cellOvprMv: { min: 2500, max: 4200, label: 'Charge Resume' },
+  cellUvpMv: { min: 1500, max: 3500, label: 'Min Cell' },
+  cellUvprMv: { min: 1800, max: 3800, label: 'Drive Resume' },
+  balanceStartMv: { min: 2500, max: 4200, label: 'Balance Start' },
+  balanceDeltaMv: { min: 5, max: 500, label: 'Balance Delta' },
+  maxChargeCurrentA: { min: 1, max: 500, label: 'Max Charge Current' },
+  maxDischargeCurrentA: { min: 1, max: 1000, label: 'Max Discharge Current' },
+  nominalCapacityAh: { min: 1, max: 1000, label: 'Capacity' },
+  cellCount: { min: 1, max: 32, label: 'Cell Count' },
+};
+
+// Explain what a raw incoming buffer actually is, for the log and the diagnostic
+// report. This never produces telemetry: it only describes the bytes the device
+// sent, so a report can carry evidence instead of a guess.
+export function explainIncomingFrame(bytes) {
+  const arr = Array.from(bytes || []).map((b) => b & 0xff);
+  const n = arr.length;
+  const hx = (b) => (b & 0xff).toString(16).padStart(2, '0').toUpperCase();
+
+  let end = n;
+  while (end > 0 && arr[end - 1] === 0) end -= 1;
+  const body = arr.slice(0, end);
+  const pad = n - end;
+
+  if (!body.length) return `${n} bytes, all zero (empty frame)`;
+  const shown = formatHex(body) + (pad ? ` + ${pad} zero byte${pad === 1 ? '' : 's'}` : '');
+
+  if (arr[0] === 0xdd && n >= 7) {
+    const cmd = arr[1];
+    const status = arr[2];
+    const len = arr[3];
+    const standardEnd = 4 + len + 3;
+    const checksum = (arr[4 + len] << 8) | arr[5 + len];
+    let sum = status + len;
+    for (let i = 0; i < len; i++) sum += arr[4 + i];
+    const expected = (0x10000 - sum) & 0xffff;
+
+    if (standardEnd <= n && arr[standardEnd - 1] === 0x77) {
+      const ok = checksum === expected;
+      return `${shown} — JBD frame, cmd 0x${hx(cmd)}, status 0x${hx(status)}, ${len} data bytes, checksum ${ok ? 'ok' : 'BAD'}`;
+    }
+    const variantEnd = standardEnd + 1;
+    if (variantEnd <= n && arr[variantEnd - 1] === 0x77 && checksum === expected) {
+      return `${shown} — JBD-style reply, cmd 0x${hx(cmd)}, status 0x${hx(status)}, ${len} data bytes, but with one extra byte before the 0x77 end marker`;
+    }
+    const at = standardEnd - 1 < n ? `0x${hx(arr[standardEnd - 1])}` : 'past the end of the frame';
+    return `${shown} — starts with 0xDD but is not a valid JBD frame (a ${len}-byte JBD reply would end at byte ${standardEnd - 1}, which is ${at})`;
+  }
+
+  if (arr[0] === 0xa5) return `${shown} — 0xA5 frame (Daly-style), not decoded`;
+  if (arr[0] === 0x55 && arr[1] === 0xaa) return `${shown} — 0x55AA frame (JK-style), not decoded`;
+  return `${shown} — not a frame from JBD, Daly or JK`;
+}
+
+export function validateSettings(s) {
+  const errors = [];
+  for (const [key, limit] of Object.entries(SETTINGS_LIMITS)) {
+    const v = Number(s[key]);
+    if (!Number.isFinite(v)) {
+      errors.push(`${limit.label} must be a number`);
+      continue;
+    }
+    if (v < limit.min || v > limit.max) {
+      errors.push(`${limit.label} must be between ${limit.min} and ${limit.max}`);
+    }
+  }
+  if (!errors.length) {
+    if (!(s.cellUvpMv < s.cellUvprMv)) errors.push('Min Cell must be lower than Drive Resume');
+    if (!(s.cellUvprMv < s.cellOvprMv)) errors.push('Drive Resume must be lower than Charge Resume');
+    if (!(s.cellOvprMv < s.cellOvpMv)) errors.push('Charge Resume must be lower than Max Cell');
+    if (!(s.balanceStartMv > s.cellUvprMv && s.balanceStartMv < s.cellOvpMv)) {
+      errors.push('Balance Start must sit between Drive Resume and Max Cell');
+    }
+  }
+  return errors;
+}
+
 export class JbdBmsCodec {
   constructor() {
     this.protocolType = 'jbd';
@@ -151,6 +231,7 @@ export class JbdBmsCodec {
     this.notifyUuidShort = 'ff01';
     this.writeUuidShort = 'ff02';
     this._buffer = [];
+    this.variantFrames = 0;
   }
 
   static computeChecksum(cmd, length, data) {
@@ -176,6 +257,14 @@ export class JbdBmsCodec {
 
   static buildReadBasicInfo() {
     return JbdBmsCodec.buildFrame(false, 0x03);
+  }
+
+  // A real JBD frame starts with 0xDD and ends with 0x77. Anything else must not
+  // be written to a characteristic whose service is the JBD ff00 service.
+  static looksLikeFrame(bytes) {
+    if (!bytes || bytes.length < 7) return false;
+    const arr = Array.from(bytes);
+    return (arr[0] & 0xff) === 0xdd && (arr[arr.length - 1] & 0xff) === 0x77;
   }
 
   static buildReadCellVoltages() {
@@ -266,12 +355,24 @@ export class JbdBmsCodec {
         continue;
       }
       if (this._buffer.length < frameLen) break;
+
+      // Standard framing ends with 0x77 at frameLen - 1. Some JBD-compatible
+      // units put one extra byte before the end marker: a real battery answered
+      // a 0x01 write with DD 01 00 00 00 00 00 77. Accept that shape as well,
+      // but only when the checksum still matches.
+      let actualLen = frameLen;
       if (this._buffer[frameLen - 1] !== 0x77) {
-        this._buffer.shift();
-        continue;
+        const variantLen = frameLen + 1;
+        if (this._buffer.length < variantLen) break;
+        if (this._buffer[variantLen - 1] !== 0x77) {
+          this._buffer.shift();
+          continue;
+        }
+        actualLen = variantLen;
+        this.variantFrames += 1;
       }
 
-      const frame = this._buffer.splice(0, frameLen);
+      const frame = this._buffer.splice(0, actualLen);
       if (status !== 0x00) continue;
 
       const payload = frame.slice(4, 4 + payloadLen);
